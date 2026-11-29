@@ -1,0 +1,19 @@
+[Unit]
+Description=Antigravity Telegram Bridge Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{USER}}
+WorkingDirectory={{WORKDIR}}
+Environment=HOME={{HOME}}
+EnvironmentFile={{WORKDIR}}/.env
+ExecStart={{PYTHON_BIN}} {{WORKDIR}}/bot_runner.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

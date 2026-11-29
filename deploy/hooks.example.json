@@ -1,0 +1,11 @@
+{
+  "telegram-notify": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/ABSOLUTE/PATH/TO/antigravity-telegram-bridge/scripts/notify_hook.sh",
+        "timeout": 15
+      }
+    ]
+  }
+}
