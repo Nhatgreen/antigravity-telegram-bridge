@@ -79,7 +79,7 @@ def _parse_scan_dirs(raw: str, default_workspace: str) -> list[str]:
 
 
 def resolve_agy_bin(configured: str = "") -> str:
-    """Locate the agy binary from config, PATH, or standard user bin directories."""
+    """Locate the agy CLI binary, preferring user CLI installs over system Electron wrappers."""
     if configured:
         expanded = os.path.expanduser(configured.strip())
         if os.path.exists(expanded):
@@ -88,14 +88,14 @@ def resolve_agy_bin(configured: str = "") -> str:
         if found:
             return found
 
-    found_in_path = shutil.which("agy")
-    if found_in_path:
-        return found_in_path
-
     for candidate in ("~/.local/bin/agy", "~/.gemini/bin/agy"):
         expanded = os.path.expanduser(candidate)
         if os.path.exists(expanded):
             return expanded
+
+    found_in_path = shutil.which("agy")
+    if found_in_path:
+        return found_in_path
     return os.path.expanduser("~/.local/bin/agy")
 
 
@@ -628,13 +628,20 @@ async def _run_agy_subprocess(cmd: list[str], cwd: str, chat_id: int, timeout_se
             ACTIVE_PROCESSES.pop(chat_id, None)
 
 
-def _format_agy_result(parsed: dict[str, Any]) -> str:
+def _format_agy_result(parsed: dict[str, Any], agy_bin: str = "") -> str:
     """Format parsed agy result into a clean Telegram message."""
     if parsed["response"]:
         if parsed["status"] != "SUCCESS" and parsed["error"]:
             return f"{parsed['response']}\n\n⚠️ *Cảnh báo:* `{parsed['error']}`"
         return parsed["response"]
     if parsed["error"]:
+        if "Electron/Chromium" in parsed["error"]:
+            return (
+                "⚠️ *`AGY_BIN` đang trỏ nhầm vào bản Antigravity IDE (Electron)* thay vì Antigravity CLI:\n"
+                f"`{agy_bin}`\n\n"
+                "👉 Sếp sửa `AGY_BIN` trong `.env` thành `~/.local/bin/agy` (hoặc cài CLI bằng "
+                "`curl -fsSL https://antigravity.google/cli/install.sh | bash`) rồi `sudo systemctl restart antigravity-bot` ạ."
+            )
         return f"⚠️ *Thông báo từ Antigravity ({parsed['status']}):*\n```\n{parsed['error']}\n```"
     return "✅ *Antigravity:* Tác vụ đã hoàn tất thành công!"
 
@@ -696,7 +703,7 @@ async def execute_agy(prompt: str, chat_id: int, config: Optional[BridgeConfig] 
                 clean_title = current_title
             set_user_session(chat_id, new_cid, clean_title, cwd, mode=mode, model=model, config=cfg)
 
-        return _format_agy_result(parsed)
+        return _format_agy_result(parsed, cfg.agy_bin)
     except asyncio.TimeoutError:
         return f"⏱️ *Quá thời gian chờ ({cfg.timeout_seconds}s).* Em đã dừng lệnh hiện tại để tránh treo server."
     except asyncio.CancelledError:
@@ -864,6 +871,7 @@ async def sessions_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_edit_or_reply(
             update,
             "⚠️ Chưa tìm thấy phiên nào trong database. Sếp hãy dùng `/projects` hoặc nhắn tin để tạo phiên mới nhé.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]),
         )
         return
 
@@ -892,6 +900,7 @@ async def projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_edit_or_reply(
             update,
             "⚠️ Chưa tìm thấy thư mục dự án nào.\nSếp có thể dùng `/cd /duong/dan/du/an` hoặc cập nhật `PROJECT_SCAN_DIRS` trong `.env`.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]),
         )
         return
 
@@ -1132,6 +1141,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     data = query.data or ""
     nav_routes = {
+        "nav:start": start_command,
         "nav:sync": sync_command,
         "nav:sessions": sessions_command,
         "nav:projects": projects_command,

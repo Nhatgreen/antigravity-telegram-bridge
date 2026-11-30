@@ -209,6 +209,33 @@ class TestExecuteAgyAndNotify(unittest.TestCase):
         self.assertIn("parse_mode", calls[0])
         self.assertNotIn("parse_mode", calls[1])
 
+    def test_resolve_agy_bin_prefers_local_cli_over_path(self):
+        with tempfile.TemporaryDirectory() as fake_home, tempfile.TemporaryDirectory() as fake_sysbin:
+            local_bin = os.path.join(fake_home, ".local", "bin")
+            os.makedirs(local_bin)
+            cli_agy = os.path.join(local_bin, "agy")
+            sys_agy = os.path.join(fake_sysbin, "agy")
+            for p in (cli_agy, sys_agy):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+
+            with patch.dict(os.environ, {"HOME": fake_home, "PATH": fake_sysbin}):
+                resolved = bot_runner.resolve_agy_bin("")
+
+            self.assertEqual(resolved, cli_agy)
+
+    def test_format_agy_result_detects_electron_binary_warning(self):
+        parsed = {
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "",
+            "error": "Warning: 'p' is not in the list of known options, but still passed to Electron/Chromium.",
+        }
+        msg = bot_runner._format_agy_result(parsed, agy_bin="/usr/bin/agy")
+        self.assertIn("Antigravity IDE (Electron)", msg)
+        self.assertIn("~/.local/bin/agy", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

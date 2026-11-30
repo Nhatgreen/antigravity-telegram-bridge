@@ -25,16 +25,26 @@ echo "📥 Đang cài đặt thư viện từ requirements.txt..."
 .venv/bin/pip install --upgrade pip >/dev/null
 .venv/bin/pip install -r requirements.txt
 
-# 3. Dò tìm agy CLI
-DETECTED_AGY="$(command -v agy || true)"
-if [ -z "$DETECTED_AGY" ] && [ -x "$HOME/.local/bin/agy" ]; then
-    DETECTED_AGY="$HOME/.local/bin/agy"
+# 3. Dò tìm agy CLI (ưu tiên ~/.local/bin/agy trước để tránh lấy nhầm launcher IDE /usr/bin/agy)
+DETECTED_AGY=""
+for candidate in "$HOME/.local/bin/agy" "$HOME/.gemini/bin/agy"; do
+    if [ -x "$candidate" ]; then
+        DETECTED_AGY="$candidate"
+        break
+    fi
+done
+if [ -z "$DETECTED_AGY" ]; then
+    DETECTED_AGY="$(command -v agy || true)"
 fi
 
 if [ -n "$DETECTED_AGY" ]; then
-    echo "✅ Đã tìm thấy agy CLI tại: $DETECTED_AGY"
+    echo "✅ Đã tìm thấy agy tại: $DETECTED_AGY"
+    if ! timeout 3 "$DETECTED_AGY" --help </dev/null 2>&1 | grep -q -- "--output-format"; then
+        echo "⚠️  CẢNH BÁO: '$DETECTED_AGY' không giống Antigravity CLI (có thể là launcher Antigravity IDE Electron)!"
+        echo "    Hãy cài Antigravity CLI bằng: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+    fi
 else
-    echo "⚠️  Chưa tìm thấy 'agy' trong PATH hoặc ~/.local/bin/agy."
+    echo "⚠️  Chưa tìm thấy 'agy' trong ~/.local/bin/agy hoặc PATH."
     echo "    Bạn vẫn có thể cấu hình AGY_BIN sau trong .env."
 fi
 
