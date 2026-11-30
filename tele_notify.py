@@ -1,6 +1,8 @@
 """One-way Telegram notification helper (importable module or standalone CLI)."""
 
+import html
 import os
+import re
 import sys
 from typing import Optional
 
@@ -8,6 +10,7 @@ from dotenv import load_dotenv
 import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _resolve_target_chat_id(explicit_chat_id: Optional[str] = None) -> str:
@@ -21,7 +24,7 @@ def _resolve_target_chat_id(explicit_chat_id: Optional[str] = None) -> str:
 
 def notify_telegram(
     message: str,
-    parse_mode: Optional[str] = "Markdown",
+    parse_mode: Optional[str] = "HTML",
     bot_token: Optional[str] = None,
     chat_id: Optional[str] = None,
     env_path: Optional[str] = None,
@@ -52,9 +55,11 @@ def notify_telegram(
         if res_data.get("ok"):
             return True
 
-        # Retry without parse_mode if Markdown formatting caused a Telegram 400 error
+        # Retry as clean plain text if formatting caused a Telegram 400 error
         if parse_mode and response.status_code == 400:
             payload.pop("parse_mode", None)
+            if parse_mode.upper() == "HTML":
+                payload["text"] = html.unescape(_HTML_TAG_RE.sub("", payload["text"]))
             retry = requests.post(url, json=payload, timeout=10)
             if retry.json().get("ok"):
                 return True
@@ -68,7 +73,7 @@ def notify_telegram(
 
 if __name__ == "__main__":
     text = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else (
-        "🚀 *Antigravity Server Notification*\nKiểm tra gửi thông báo từ `tele_notify.py` thành công!"
+        "🚀 <b>Antigravity Server Notification</b>\nKiểm tra gửi thông báo từ tele_notify.py thành công!"
     )
     ok = notify_telegram(text)
     sys.exit(0 if ok else 1)

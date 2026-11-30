@@ -2,9 +2,11 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import html
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -629,21 +631,22 @@ async def _run_agy_subprocess(cmd: list[str], cwd: str, chat_id: int, timeout_se
 
 
 def _format_agy_result(parsed: dict[str, Any], agy_bin: str = "") -> str:
-    """Format parsed agy result into a clean Telegram message."""
+    """Format parsed agy result into a clean Markdown/text response."""
     if parsed["response"]:
         if parsed["status"] != "SUCCESS" and parsed["error"]:
-            return f"{parsed['response']}\n\n⚠️ *Cảnh báo:* `{parsed['error']}`"
+            return f"{parsed['response']}\n\n⚠️ **Cảnh báo:** {parsed['error']}"
         return parsed["response"]
     if parsed["error"]:
         if "Electron/Chromium" in parsed["error"]:
             return (
-                "⚠️ *`AGY_BIN` đang trỏ nhầm vào bản Antigravity IDE (Electron)* thay vì Antigravity CLI:\n"
-                f"`{agy_bin}`\n\n"
-                "👉 Sếp sửa `AGY_BIN` trong `.env` thành `~/.local/bin/agy` (hoặc cài CLI bằng "
-                "`curl -fsSL https://antigravity.google/cli/install.sh | bash`) rồi `sudo systemctl restart antigravity-bot` ạ."
+                "⚠️ **AGY_BIN đang trỏ nhầm vào bản Antigravity IDE (Electron)** thay vì Antigravity CLI:\n"
+                f"{agy_bin}\n\n"
+                "👉 Sếp sửa `AGY_BIN` trong `.env` thành `~/.local/bin/agy` "
+                "(hoặc cài CLI bằng `curl -fsSL https://antigravity.google/cli/install.sh | bash`) "
+                "rồi chạy `sudo systemctl restart antigravity-bot` ạ."
             )
-        return f"⚠️ *Thông báo từ Antigravity ({parsed['status']}):*\n```\n{parsed['error']}\n```"
-    return "✅ *Antigravity:* Tác vụ đã hoàn tất thành công!"
+        return f"⚠️ **Thông báo từ Antigravity ({parsed['status']}):**\n{parsed['error']}"
+    return "✅ **Antigravity:** Tác vụ đã hoàn tất thành công!"
 
 
 async def execute_agy(prompt: str, chat_id: int, config: Optional[BridgeConfig] = None) -> str:
@@ -705,29 +708,163 @@ async def execute_agy(prompt: str, chat_id: int, config: Optional[BridgeConfig] 
 
         return _format_agy_result(parsed, cfg.agy_bin)
     except asyncio.TimeoutError:
-        return f"⏱️ *Quá thời gian chờ ({cfg.timeout_seconds}s).* Em đã dừng lệnh hiện tại để tránh treo server."
+        return f"⏱️ **Quá thời gian chờ ({cfg.timeout_seconds}s).** Em đã dừng lệnh hiện tại để tránh treo server."
     except asyncio.CancelledError:
         return "🛑 Tác vụ đã được hủy."
     except Exception as exc:
         logger.error("Lỗi thực thi agy: %s", exc, exc_info=True)
-        return f"❌ *Lỗi thực thi Antigravity:* `{exc}`"
+        return f"❌ **Lỗi thực thi Antigravity:** {exc}"
 
 
 # ==============================================================================
-# TELEGRAM MESSAGE HELPERS
+# TELEGRAM HTML FORMATTER & MESSAGE HELPERS
 # ==============================================================================
 
-async def safe_edit_or_reply(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
-    """Safely edit a callback message or send a new reply, falling back to plain text."""
+_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n?(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_BOLD_STAR_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)", re.DOTALL)
+_STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?!\s)([^_\n]+?)(?<!\s)_(?!\w)")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+_QUOTE_RE = re.compile(r"^\s*&gt;\s?(.*)$", re.MULTILINE)
+_BULLET_RE = re.compile(r"^\s*[-*]\s+(.+)$", re.MULTILINE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def strip_html_tags(text: str) -> str:
+    """Convert Telegram HTML back to clean plain text for fallback delivery."""
+    return html.unescape(_HTML_TAG_RE.sub("", text))
+
+
+def split_markdown_chunks(text: str, max_len: int = 3200) -> list[str]:
+    """Split Markdown into chunks <= max_len while preserving fenced code blocks."""
+    raw = (text or "").strip()
+    if not raw:
+        return ["(Tác vụ đã hoàn tất)"]
+    if len(raw) <= max_len:
+        return [raw]
+
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = 0
+    open_fence_lang: Optional[str] = None
+
+    for line in raw.splitlines():
+        stripped = line.lstrip()
+        # Handle single lines longer than max_len
+        if len(line) > max_len:
+            if current_lines:
+                chunk_text = "\n".join(current_lines)
+                if open_fence_lang is not None:
+                    chunk_text += "\n```"
+                chunks.append(chunk_text)
+                current_lines = [f"```{open_fence_lang}"] if open_fence_lang is not None else []
+                current_len = len(current_lines[0]) if current_lines else 0
+            for idx in range(0, len(line), max_len):
+                piece = line[idx : idx + max_len]
+                if idx + max_len < len(line):
+                    chunks.append(piece)
+                else:
+                    current_lines.append(piece)
+                    current_len += len(piece) + 1
+            continue
+
+        line_cost = len(line) + (1 if current_lines else 0)
+        if current_lines and current_len + line_cost > max_len:
+            chunk_text = "\n".join(current_lines)
+            if open_fence_lang is not None:
+                chunk_text += "\n```"
+            chunks.append(chunk_text)
+            current_lines = [f"```{open_fence_lang}"] if open_fence_lang is not None else []
+            current_len = len(current_lines[0]) if current_lines else 0
+
+        current_lines.append(line)
+        current_len += len(line) + 1
+
+        if stripped.startswith("```"):
+            if open_fence_lang is None:
+                open_fence_lang = stripped[3:].strip()
+            else:
+                open_fence_lang = None
+
+    if current_lines:
+        chunk_text = "\n".join(current_lines)
+        if open_fence_lang is not None:
+            chunk_text += "\n```"
+        chunks.append(chunk_text)
+
+    return chunks or ["(Tác vụ đã hoàn tất)"]
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert standard Markdown output into clean, safe Telegram HTML."""
+    code_blocks: list[tuple[str, str]] = []
+    inline_codes: list[str] = []
+
+    def _stash_block(match: re.Match[str]) -> str:
+        idx = len(code_blocks)
+        lang = match.group(1) or ""
+        body = match.group(2).strip("\n")
+        code_blocks.append((lang, body))
+        return f"\x00CODEBLOCK{idx}\x00"
+
+    def _stash_inline(match: re.Match[str]) -> str:
+        idx = len(inline_codes)
+        inline_codes.append(match.group(1))
+        return f"\x00INLINECODE{idx}\x00"
+
+    working = _FENCE_RE.sub(_stash_block, text or "")
+    working = _INLINE_CODE_RE.sub(_stash_inline, working)
+    working = html.escape(working, quote=False)
+
+    working = _BULLET_RE.sub(r"• \1", working)
+    working = _LINK_RE.sub(
+        lambda m: f'<a href="{html.escape(html.unescape(m.group(2)), quote=True)}">{m.group(1)}</a>',
+        working,
+    )
+    working = _BOLD_STAR_RE.sub(r"<b>\1</b>", working)
+    working = _BOLD_UNDER_RE.sub(r"<b>\1</b>", working)
+    working = _STRIKE_RE.sub(r"<s>\1</s>", working)
+    working = _ITALIC_STAR_RE.sub(r"<i>\1</i>", working)
+    working = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", working)
+    working = _HEADING_RE.sub(
+        lambda m: f"<b>{m.group(1).replace('<b>', '').replace('</b>', '')}</b>",
+        working,
+    )
+    working = _QUOTE_RE.sub(
+        lambda m: f"▎ <i>{m.group(1).replace('<i>', '').replace('</i>', '')}</i>",
+        working,
+    )
+
+    for idx, code in enumerate(inline_codes):
+        working = working.replace(f"\x00INLINECODE{idx}\x00", f"<code>{html.escape(code, quote=False)}</code>")
+
+    for idx, (lang, body) in enumerate(code_blocks):
+        escaped_body = html.escape(body, quote=False)
+        if lang and re.fullmatch(r"[a-zA-Z0-9_+-]+", lang):
+            replacement = f'<pre><code class="language-{lang}">{escaped_body}</code></pre>'
+        else:
+            replacement = f"<pre>{escaped_body}</pre>"
+        working = working.replace(f"\x00CODEBLOCK{idx}\x00", replacement)
+
+    return working
+
+
+async def safe_edit_or_reply(update: Update, html_text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
+    """Safely edit a callback message or send a new HTML reply with clean plain-text fallback."""
+    plain_text = strip_html_tags(html_text)
     if update.callback_query:
         try:
-            await update.callback_query.edit_message_text(text, parse_mode="Markdown", reply_markup=reply_markup)
+            await update.callback_query.edit_message_text(html_text, parse_mode="HTML", reply_markup=reply_markup)
             return
         except BadRequest as exc:
             if "Message is not modified" in str(exc):
                 return
             try:
-                await update.callback_query.edit_message_text(text, reply_markup=reply_markup)
+                await update.callback_query.edit_message_text(plain_text, reply_markup=reply_markup)
                 return
             except Exception:
                 pass
@@ -738,16 +875,13 @@ async def safe_edit_or_reply(update: Update, text: str, reply_markup: Optional[I
     if not target:
         return
     try:
-        await target.reply_text(text, parse_mode="Markdown", reply_markup=reply_markup)
+        await target.reply_text(html_text, parse_mode="HTML", reply_markup=reply_markup)
     except Exception:
-        await target.reply_text(text, reply_markup=reply_markup)
+        await target.reply_text(plain_text, reply_markup=reply_markup)
 
 
-async def send_smart_reply(update: Update, text: str, status_msg: Any = None) -> None:
-    """Send potentially long responses in <= 4000-char chunks with Markdown fallback."""
-    max_chunk = 4000
-    chunks = [text[i : i + max_chunk] for i in range(0, len(text), max_chunk)] or ["(Tác vụ đã hoàn tất)"]
-
+async def send_smart_reply(update: Update, text: str, status_msg: Any = None, is_markdown: bool = True) -> None:
+    """Send long responses cleanly in Telegram HTML chunks with plain-text fallback."""
     if status_msg:
         try:
             await status_msg.delete()
@@ -757,12 +891,23 @@ async def send_smart_reply(update: Update, text: str, status_msg: Any = None) ->
     target = update.effective_message or update.message
     if not target:
         return
-    for chunk in chunks:
+
+    raw_chunks = split_markdown_chunks(text, max_len=3200)
+    for chunk in raw_chunks:
+        html_chunk = markdown_to_telegram_html(chunk) if is_markdown else chunk
+        if len(html_chunk) > 4096:
+            html_chunk = strip_html_tags(html_chunk)[:4096]
+            try:
+                await target.reply_text(html_chunk)
+                continue
+            except Exception as exc:
+                logger.error("Lỗi gửi tin nhắn Telegram: %s", exc)
+                continue
         try:
-            await target.reply_text(chunk, parse_mode="Markdown")
+            await target.reply_text(html_chunk, parse_mode="HTML")
         except Exception:
             try:
-                await target.reply_text(chunk)
+                await target.reply_text(strip_html_tags(html_chunk)[:4096])
             except Exception as exc:
                 logger.error("Lỗi gửi tin nhắn Telegram: %s", exc)
 
@@ -795,22 +940,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     folder_name = os.path.basename(folder.rstrip(os.sep)) or folder
     mode_display = session.get("mode") or "default"
     model_display = session.get("model") or "mặc định"
+    title_display = session.get("title", "Phiên mới")
 
     welcome_text = (
-        "👑 *Chào Sếp! Em là Antigravity Server Bot.*\n\n"
-        f"⚡ *Data Dir:* `{CONFIG.app_data_dir}`\n"
-        f"📌 *Phiên hiện tại:* `{session.get('title', 'Phiên mới')}`\n"
-        f"📁 *Project:* `{folder_name}` (`{folder}`)\n"
-        f"⚙️ *Mode:* `{mode_display}` | *Model:* `{model_display}`\n\n"
-        "Sếp chỉ cần nhắn yêu cầu vào đây, em sẽ chạy trực tiếp qua `agy` trên server và trả kết quả về Telegram.\n\n"
-        "👇 *Lệnh nhanh:*\n"
-        "• `/projects` — Chọn thư mục dự án trên server\n"
-        "• `/sessions` — Chọn phiên chat gần đây\n"
-        "• `/new [path]` — Bắt đầu phiên mới\n"
-        "• `/cd <path>` — Chuyển nhanh sang thư mục bất kỳ\n"
-        "• `/mode` / `/model` — Đổi chế độ chạy & model\n"
-        "• `/cancel` — Dừng tác vụ đang chạy\n"
-        "• `/status` — Kiểm tra trạng thái server"
+        "👑 <b>Chào Sếp! Em là Antigravity Server Bot.</b>\n\n"
+        f"📌 <b>Phiên hiện tại:</b> {html.escape(title_display)}\n"
+        f"📁 <b>Dự án:</b> {html.escape(folder_name)}\n"
+        f"📂 <b>Thư mục:</b> {html.escape(folder)}\n"
+        f"⚙️ <b>Chế độ:</b> {html.escape(mode_display)}  •  <b>Model:</b> {html.escape(model_display)}\n"
+        f"⚡ <b>Data dir:</b> {html.escape(CONFIG.app_data_dir)}\n\n"
+        "Sếp nhắn yêu cầu trực tiếp vào đây, em sẽ chạy qua Antigravity CLI trên server và gửi kết quả lại cho Sếp.\n\n"
+        "👇 <b>Lệnh nhanh:</b>\n"
+        "• /projects — Chọn thư mục dự án trên server\n"
+        "• /sessions — Chọn phiên chat gần đây\n"
+        "• /new — Bắt đầu phiên mới (hoặc /new kèm đường dẫn)\n"
+        "• /cd — Chuyển nhanh sang thư mục bất kỳ\n"
+        "• /mode hoặc /model — Đổi chế độ chạy &amp; model\n"
+        "• /cancel — Dừng tác vụ đang chạy\n"
+        "• /status — Kiểm tra trạng thái server"
     )
 
     keyboard = [
@@ -840,18 +987,20 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not latest:
         await safe_edit_or_reply(
             update,
-            f"⚠️ Chưa có phiên nào trong `{CONFIG.db_path}`.\nSếp có thể nhắn tin trực tiếp hoặc dùng `/new` để khởi tạo phiên đầu tiên.",
+            f"⚠️ Chưa có phiên nào trong <b>{html.escape(CONFIG.db_path)}</b>.\n"
+            "Sếp có thể nhắn tin trực tiếp hoặc dùng /new để khởi tạo phiên đầu tiên.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]),
         )
         return
 
     updated = set_user_session(chat_id, latest["id"], latest["title"], latest["folder"])
     folder_name = os.path.basename(updated["folder"].rstrip(os.sep)) or updated["folder"]
     msg = (
-        "🔄 *ĐÃ ĐỒNG BỘ PHIÊN GẦN NHẤT!*\n\n"
-        f"📌 *Tiêu đề:* `{updated['title']}`\n"
-        f"📁 *Project:* `{folder_name}`\n"
-        f"📂 *Đường dẫn:* `{updated['folder']}`\n"
-        f"🆔 *Conversation ID:* `{updated['id']}`"
+        "🔄 <b>ĐÃ ĐỒNG BỘ PHIÊN GẦN NHẤT</b>\n\n"
+        f"📌 <b>Tiêu đề:</b> {html.escape(updated['title'])}\n"
+        f"📁 <b>Dự án:</b> {html.escape(folder_name)}\n"
+        f"📂 <b>Thư mục:</b> {html.escape(updated['folder'])}\n"
+        f"🆔 <b>Conversation ID:</b> <code>{html.escape(updated['id'])}</code>"
     )
     keyboard = [[
         InlineKeyboardButton("➕ Tạo phiên mới", callback_data="nav:new"),
@@ -870,7 +1019,7 @@ async def sessions_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not sessions:
         await safe_edit_or_reply(
             update,
-            "⚠️ Chưa tìm thấy phiên nào trong database. Sếp hãy dùng `/projects` hoặc nhắn tin để tạo phiên mới nhé.",
+            "⚠️ Chưa tìm thấy phiên nào trong database.\nSếp hãy dùng /projects hoặc nhắn tin để tạo phiên mới nhé.",
             InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]),
         )
         return
@@ -886,7 +1035,7 @@ async def sessions_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         InlineKeyboardButton("📁 Xem Projects", callback_data="nav:projects"),
         InlineKeyboardButton("🔄 Làm mới", callback_data="nav:sessions"),
     ])
-    await safe_edit_or_reply(update, "📋 *CÁC PHIÊN GẦN ĐÂY CỦA ANTIGRAVITY*\n\nChọn phiên muốn tiếp tục:", InlineKeyboardMarkup(keyboard))
+    await safe_edit_or_reply(update, "📋 <b>CÁC PHIÊN GẦN ĐÂY CỦA ANTIGRAVITY</b>\n\nChọn phiên muốn tiếp tục:", InlineKeyboardMarkup(keyboard))
 
 
 async def projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -899,7 +1048,8 @@ async def projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not projects:
         await safe_edit_or_reply(
             update,
-            "⚠️ Chưa tìm thấy thư mục dự án nào.\nSếp có thể dùng `/cd /duong/dan/du/an` hoặc cập nhật `PROJECT_SCAN_DIRS` trong `.env`.",
+            "⚠️ Chưa tìm thấy thư mục dự án nào.\n"
+            "Sếp có thể gửi lệnh /cd kèm đường dẫn thư mục, hoặc cập nhật <b>PROJECT_SCAN_DIRS</b> trong file <b>.env</b>.",
             InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]),
         )
         return
@@ -916,7 +1066,7 @@ async def projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         keyboard.append(row)
 
     keyboard.append([InlineKeyboardButton("📋 Xem các phiên gần đây", callback_data="nav:sessions")])
-    await safe_edit_or_reply(update, "📁 *DANH SÁCH DỰ ÁN TRÊN SERVER*\n\nSếp chọn dự án muốn làm việc:", InlineKeyboardMarkup(keyboard))
+    await safe_edit_or_reply(update, "📁 <b>DANH SÁCH DỰ ÁN TRÊN SERVER</b>\n\nSếp chọn dự án muốn làm việc:", InlineKeyboardMarkup(keyboard))
 
 
 async def current_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -928,14 +1078,16 @@ async def current_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     session = get_user_session(chat_id)
     folder = session.get("folder", CONFIG.default_workspace)
     folder_name = os.path.basename(folder.rstrip(os.sep)) or folder
+    cid = session.get("id")
+    cid_html = f"<code>{html.escape(cid)}</code>" if cid else "<i>Chưa tạo (sẽ tạo ở tin nhắn tới)</i>"
     msg = (
-        "🎯 *THÔNG TIN PHIÊN HIỆN TẠI*\n\n"
-        f"📌 *Tiêu đề:* `{session.get('title', 'Phiên mới')}`\n"
-        f"📁 *Project:* `{folder_name}`\n"
-        f"📂 *Đường dẫn:* `{folder}`\n"
-        f"🆔 *Conversation ID:* `{session.get('id') or 'Chưa tạo (sẽ tạo ở tin nhắn tới)'}`\n"
-        f"⚙️ *Mode:* `{session.get('mode') or 'default'}`\n"
-        f"🤖 *Model:* `{session.get('model') or 'mặc định'}`"
+        "🎯 <b>THÔNG TIN PHIÊN HIỆN TẠI</b>\n\n"
+        f"📌 <b>Tiêu đề:</b> {html.escape(session.get('title', 'Phiên mới'))}\n"
+        f"📁 <b>Dự án:</b> {html.escape(folder_name)}\n"
+        f"📂 <b>Thư mục:</b> {html.escape(folder)}\n"
+        f"🆔 <b>Conversation ID:</b> {cid_html}\n"
+        f"⚙️ <b>Mode:</b> {html.escape(session.get('mode') or 'default')}\n"
+        f"🤖 <b>Model:</b> {html.escape(session.get('model') or 'mặc định')}"
     )
     keyboard = [[
         InlineKeyboardButton("📋 Đổi phiên", callback_data="nav:sessions"),
@@ -955,15 +1107,15 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     running = "🔄 Đang xử lý 1 tác vụ" if chat_id in ACTIVE_PROCESSES else "🟢 Đang rảnh"
 
     msg = (
-        "🖥️ *TRẠNG THÁI SERVER BRIDGE*\n\n"
-        f"• *Trạng thái bot:* {running}\n"
-        f"• *CLI `agy`:* {agy_exists} (`{CONFIG.agy_bin}`)\n"
-        f"• *App Data Dir:* `{CONFIG.app_data_dir}`\n"
-        f"• *SQLite DB:* {db_exists}\n"
-        f"• *Sandbox:* `{CONFIG.sandbox}` | *Auto-skip permissions:* `{CONFIG.skip_permissions}`\n"
-        f"• *Timeout:* `{CONFIG.timeout_seconds}s`"
+        "🖥️ <b>TRẠNG THÁI SERVER BRIDGE</b>\n\n"
+        f"• <b>Trạng thái bot:</b> {running}\n"
+        f"• <b>CLI agy:</b> {agy_exists} ({html.escape(CONFIG.agy_bin)})\n"
+        f"• <b>App Data Dir:</b> {html.escape(CONFIG.app_data_dir)}\n"
+        f"• <b>SQLite DB:</b> {db_exists}\n"
+        f"• <b>Sandbox:</b> {CONFIG.sandbox}  •  <b>Auto-skip permissions:</b> {CONFIG.skip_permissions}\n"
+        f"• <b>Timeout:</b> {CONFIG.timeout_seconds}s"
     )
-    await safe_edit_or_reply(update, msg)
+    await safe_edit_or_reply(update, msg, InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại Menu", callback_data="nav:start")]]))
 
 
 async def new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -978,7 +1130,7 @@ async def new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if context.args:
         custom_path = os.path.abspath(os.path.expanduser(" ".join(context.args)))
         if not os.path.isdir(custom_path):
-            await safe_edit_or_reply(update, f"❌ Thư mục không tồn tại trên server: `{custom_path}`")
+            await safe_edit_or_reply(update, f"❌ Thư mục không tồn tại trên server: {html.escape(custom_path)}")
             return
         folder = custom_path
 
@@ -986,7 +1138,10 @@ async def new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     set_user_session(chat_id, "", f"Phiên mới: {folder_name}", folder)
     await safe_edit_or_reply(
         update,
-        f"✨ *Đã chuyển sang phiên mới!*\n📁 *Project:* `{folder_name}`\n📂 *Thư mục:* `{folder}`\n\n👉 Mời Sếp gửi yêu cầu đầu tiên ạ.",
+        f"✨ <b>Đã chuyển sang phiên mới!</b>\n"
+        f"📁 <b>Dự án:</b> {html.escape(folder_name)}\n"
+        f"📂 <b>Thư mục:</b> {html.escape(folder)}\n\n"
+        "👉 Mời Sếp gửi yêu cầu đầu tiên ạ.",
     )
 
 
@@ -998,17 +1153,24 @@ async def cd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     if not context.args:
         current_folder = get_user_session(chat_id).get("folder", CONFIG.default_workspace)
-        await safe_edit_or_reply(update, f"📂 Thư mục hiện tại: `{current_folder}`\nCách dùng: `/cd /duong/dan/thu/muc`")
+        await safe_edit_or_reply(
+            update,
+            f"📂 <b>Thư mục hiện tại:</b> {html.escape(current_folder)}\n"
+            "Cách dùng: <code>/cd /duong/dan/thu/muc</code>",
+        )
         return
 
     target_path = os.path.abspath(os.path.expanduser(" ".join(context.args)))
     if not os.path.isdir(target_path):
-        await safe_edit_or_reply(update, f"❌ Không tìm thấy thư mục: `{target_path}`")
+        await safe_edit_or_reply(update, f"❌ Không tìm thấy thư mục: {html.escape(target_path)}")
         return
 
     folder_name = os.path.basename(target_path.rstrip(os.sep)) or target_path
     set_user_session(chat_id, "", f"Phiên mới: {folder_name}", target_path)
-    await safe_edit_or_reply(update, f"✅ Đã chuyển workspace sang:\n`{target_path}`\n*(Đã mở phiên mới tại thư mục này)*")
+    await safe_edit_or_reply(
+        update,
+        f"✅ <b>Đã chuyển workspace sang:</b>\n{html.escape(target_path)}\n<i>(Đã mở phiên mới tại thư mục này)</i>",
+    )
 
 
 async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1020,12 +1182,12 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if context.args:
         chosen = context.args[0].strip()
         if chosen not in SUPPORTED_MODES:
-            await safe_edit_or_reply(update, f"❌ Mode không hợp lệ. Chọn một trong: `{', '.join(SUPPORTED_MODES)}`")
+            await safe_edit_or_reply(update, f"❌ Mode không hợp lệ. Chọn một trong: {', '.join(SUPPORTED_MODES)}")
             return
         session = get_user_session(chat_id)
         mode_val = "" if chosen == "default" else chosen
         set_user_session(chat_id, session.get("id", ""), session.get("title", ""), session.get("folder", ""), mode=mode_val)
-        await safe_edit_or_reply(update, f"✅ Đã đổi execution mode sang: `{chosen}`")
+        await safe_edit_or_reply(update, f"✅ Đã đổi execution mode sang: <b>{html.escape(chosen)}</b>")
         return
 
     current_mode = get_user_session(chat_id).get("mode") or "default"
@@ -1039,7 +1201,11 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             for m in SUPPORTED_MODES[2:]
         ],
     ]
-    await safe_edit_or_reply(update, f"⚙️ *Chọn Execution Mode* (hiện tại: `{current_mode}`):", InlineKeyboardMarkup(keyboard))
+    await safe_edit_or_reply(
+        update,
+        f"⚙️ <b>Chọn Execution Mode</b> (hiện tại: <b>{html.escape(current_mode)}</b>):",
+        InlineKeyboardMarkup(keyboard),
+    )
 
 
 async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1053,17 +1219,17 @@ async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         current_model = session.get("model") or "mặc định"
         await safe_edit_or_reply(
             update,
-            f"🤖 *Model hiện tại:* `{current_model}`\n\n"
-            "• Đặt model: `/model <slug>` (ví dụ `/model gemini-4-hydrogen-medium`)\n"
-            "• Quay về mặc định: `/model default`\n"
-            "• Xem danh sách model: `/model list`",
+            f"🤖 <b>Model hiện tại:</b> {html.escape(current_model)}\n\n"
+            "• Đặt model: <code>/model gemini-4-hydrogen-medium</code>\n"
+            "• Quay về mặc định: /model default\n"
+            "• Xem danh sách model: /model list",
         )
         return
 
     arg = context.args[0].strip()
     if arg == "list":
         if not os.path.exists(CONFIG.agy_bin):
-            await safe_edit_or_reply(update, "❌ Không tìm thấy CLI `agy`.")
+            await safe_edit_or_reply(update, "❌ Không tìm thấy CLI agy.")
             return
         proc = await asyncio.create_subprocess_exec(
             CONFIG.agy_bin,
@@ -1074,12 +1240,12 @@ async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         stdout_b, stderr_b = await proc.communicate()
         out = stdout_b.decode("utf-8", errors="replace").strip() or stderr_b.decode("utf-8", errors="replace").strip()
-        await send_smart_reply(update, f"🤖 *Danh sách model khả dụng:*\n```\n{out[:3500]}\n```")
+        await send_smart_reply(update, f"🤖 **Danh sách model khả dụng:**\n```\n{out[:3500]}\n```")
         return
 
     new_model = "" if arg in {"default", "reset"} else arg
     set_user_session(chat_id, session.get("id", ""), session.get("title", ""), session.get("folder", ""), model=new_model)
-    await safe_edit_or_reply(update, f"✅ Đã đặt model: `{new_model or 'mặc định'}`")
+    await safe_edit_or_reply(update, f"✅ Đã đặt model: <b>{html.escape(new_model or 'mặc định')}</b>")
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1097,7 +1263,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         proc.terminate()
         await safe_edit_or_reply(update, "🛑 Đã gửi tín hiệu dừng tác vụ Antigravity đang chạy.")
     except Exception as exc:
-        await safe_edit_or_reply(update, f"⚠️ Không thể dừng tác vụ: `{exc}`")
+        await safe_edit_or_reply(update, f"⚠️ Không thể dừng tác vụ: {html.escape(str(exc))}")
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1107,17 +1273,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     help_text = (
-        "📖 *HƯỚNG DẪN SỬ DỤNG ANTIGRAVITY SERVER BOT*\n\n"
-        "• `/projects` — Danh sách thư mục dự án\n"
-        "• `/sessions` — Chọn phiên chat có sẵn\n"
-        "• `/sync` — Đồng bộ với phiên mới nhất\n"
-        "• `/new [path]` — Bắt đầu phiên chat mới\n"
-        "• `/cd <path>` — Đổi sang thư mục bất kỳ trên server\n"
-        "• `/current` — Xem phiên & workspace hiện tại\n"
-        "• `/mode` — Chọn chế độ thực thi (`default`, `accept-edits`, `auto`, `plan`)\n"
-        "• `/model [slug|list|default]` — Xem hoặc đổi model\n"
-        "• `/cancel` — Dừng lệnh `agy` đang chạy\n"
-        "• `/status` — Kiểm tra tình trạng bridge trên server\n\n"
+        "📖 <b>HƯỚNG DẪN SỬ DỤNG ANTIGRAVITY SERVER BOT</b>\n\n"
+        "• /projects — Danh sách thư mục dự án\n"
+        "• /sessions — Chọn phiên chat có sẵn\n"
+        "• /sync — Đồng bộ với phiên mới nhất\n"
+        "• /new — Bắt đầu phiên chat mới (hoặc /new kèm đường dẫn)\n"
+        "• /cd — Đổi sang thư mục bất kỳ trên server\n"
+        "• /current — Xem phiên &amp; workspace hiện tại\n"
+        "• /mode — Chọn chế độ thực thi (default, accept-edits, auto, plan)\n"
+        "• /model — Xem hoặc đổi model\n"
+        "• /cancel — Dừng lệnh agy đang chạy\n"
+        "• /status — Kiểm tra tình trạng bridge trên server\n\n"
         "👉 Nhắn tin văn bản bất kỳ để gửi thẳng vào Antigravity."
     )
     await safe_edit_or_reply(update, help_text)
@@ -1160,7 +1326,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             session = get_user_session(chat_id)
             mode_val = "" if chosen == "default" else chosen
             set_user_session(chat_id, session.get("id", ""), session.get("title", ""), session.get("folder", ""), mode=mode_val)
-            await safe_edit_or_reply(update, f"✅ Đã đổi execution mode sang: `{chosen}`")
+            await safe_edit_or_reply(update, f"✅ Đã đổi execution mode sang: <b>{html.escape(chosen)}</b>")
         return
 
     if data.startswith("s:"):
@@ -1172,10 +1338,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         set_user_session(chat_id, info["id"], info["title"], info["folder"])
         folder_name = os.path.basename(info["folder"].rstrip(os.sep)) or info["folder"]
         msg = (
-            "✅ *ĐÃ KẾT NỐI VÀO PHIÊN:*\n\n"
-            f"📌 *Tiêu đề:* `{info['title']}`\n"
-            f"📁 *Project:* `{folder_name}`\n"
-            f"📂 *Đường dẫn:* `{info['folder']}`"
+            "✅ <b>ĐÃ KẾT NỐI VÀO PHIÊN</b>\n\n"
+            f"📌 <b>Tiêu đề:</b> {html.escape(info['title'])}\n"
+            f"📁 <b>Dự án:</b> {html.escape(folder_name)}\n"
+            f"📂 <b>Thư mục:</b> {html.escape(info['folder'])}"
         )
         keyboard = [[
             InlineKeyboardButton("📋 Đổi phiên khác", callback_data="nav:sessions"),
@@ -1191,7 +1357,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             projects = context.application.bot_data.get("projects") or get_distinct_projects()
             selected = projects[idx]
         except Exception:
-            await safe_edit_or_reply(update, "❌ Danh sách dự án đã thay đổi, Sếp chạy lại `/projects` nhé.")
+            await safe_edit_or_reply(update, "❌ Danh sách dự án đã thay đổi, Sếp chạy lại /projects nhé.")
             return
 
         proj_path, proj_name = selected["path"], selected["name"]
@@ -1199,7 +1365,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             set_user_session(chat_id, "", f"Phiên mới: {proj_name}", proj_path)
             await safe_edit_or_reply(
                 update,
-                f"✨ *Đã mở phiên mới cho dự án `{proj_name}`!*\n📂 *Thư mục:* `{proj_path}`\n\n👉 Mời Sếp gửi yêu cầu đầu tiên ạ.",
+                f"✨ <b>Đã mở phiên mới cho dự án {html.escape(proj_name)}!</b>\n"
+                f"📂 <b>Thư mục:</b> {html.escape(proj_path)}\n\n"
+                "👉 Mời Sếp gửi yêu cầu đầu tiên ạ.",
             )
             return
 
@@ -1211,7 +1379,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         keyboard.append([InlineKeyboardButton("🔙 Quay lại danh sách", callback_data="nav:projects")])
         await safe_edit_or_reply(
             update,
-            f"📁 *DỰ ÁN: {proj_name}*\n📂 *Đường dẫn:* `{proj_path}`\n\nSếp chọn cách làm việc:",
+            f"📁 <b>DỰ ÁN: {html.escape(proj_name)}</b>\n"
+            f"📂 <b>Thư mục:</b> {html.escape(proj_path)}\n\n"
+            "Sếp chọn cách làm việc:",
             InlineKeyboardMarkup(keyboard),
         )
 
@@ -1228,7 +1398,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     lock = get_chat_lock(chat_id)
     if lock.locked():
-        await update.effective_message.reply_text("⏳ Em đang xử lý yêu cầu trước của Sếp. Đợi xong lượt này hoặc bấm `/cancel` nếu muốn hủy ạ.")
+        await update.effective_message.reply_text("⏳ Em đang xử lý yêu cầu trước của Sếp. Đợi xong lượt này hoặc bấm /cancel nếu muốn hủy ạ.")
         return
 
     async with lock:

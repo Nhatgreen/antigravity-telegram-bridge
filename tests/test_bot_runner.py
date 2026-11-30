@@ -202,12 +202,38 @@ class TestExecuteAgyAndNotify(unittest.TestCase):
             return FakeResp(200, {"ok": True})
 
         with patch.object(tele_notify.requests, "post", side_effect=fake_post):
-            ok = tele_notify.notify_telegram("bad_markdown_*text", bot_token="123:ABC", chat_id="999")
+            ok = tele_notify.notify_telegram("<b>Bad</b> & raw", bot_token="123:ABC", chat_id="999")
 
         self.assertTrue(ok)
         self.assertEqual(len(calls), 2)
-        self.assertIn("parse_mode", calls[0])
+        self.assertEqual(calls[0]["parse_mode"], "HTML")
         self.assertNotIn("parse_mode", calls[1])
+        self.assertEqual(calls[1]["text"], "Bad & raw")
+
+    def test_markdown_to_telegram_html_preserves_snake_case_and_escapes_safely(self):
+        src = (
+            "### **Tiêu đề chính**\n"
+            "- Kiểm tra `bot_runner.py` và biến AGY_APP_DATA_DIR <test>\n"
+            "> Ghi chú *quan trọng*\n"
+            "Xem [link](https://example.com?a=1&b=2)\n"
+            "```python\nprint('<ok>')\n```"
+        )
+        rendered = bot_runner.markdown_to_telegram_html(src)
+        self.assertIn("<b>Tiêu đề chính</b>", rendered)
+        self.assertNotIn("<b><b>", rendered)
+        self.assertIn("• Kiểm tra <code>bot_runner.py</code> và biến AGY_APP_DATA_DIR &lt;test&gt;", rendered)
+        self.assertIn("▎ <i>Ghi chú quan trọng</i>", rendered)
+        self.assertNotIn("<i>Ghi chú <i>", rendered)
+        self.assertIn('<a href="https://example.com?a=1&amp;b=2">link</a>', rendered)
+        self.assertIn('<pre><code class="language-python">print(\'&lt;ok&gt;\')</code></pre>', rendered)
+
+    def test_split_markdown_chunks_keeps_fenced_code_balanced(self):
+        long_code = "```bash\n" + "\n".join(f"echo line_{i}" for i in range(400)) + "\n```"
+        chunks = bot_runner.split_markdown_chunks(long_code, max_len=500)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertTrue(chunk.startswith("```bash"))
+            self.assertTrue(chunk.endswith("```"))
 
     def test_resolve_agy_bin_prefers_local_cli_over_path(self):
         with tempfile.TemporaryDirectory() as fake_home, tempfile.TemporaryDirectory() as fake_sysbin:
